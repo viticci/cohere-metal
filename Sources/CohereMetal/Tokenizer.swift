@@ -43,6 +43,11 @@ final class Detokenizer {
         return mask
     }
 
+    /// True for a token with no letter or digit in it, such as "_".
+    func isSymbol(_ id: Int) -> Bool {
+        !decode([id]).unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
+    }
+
     func decode(_ ids: [Int]) -> String {
         var out: [UInt8] = []
         for id in ids where id >= 0 && id < pieces.count && !special.contains(id) {

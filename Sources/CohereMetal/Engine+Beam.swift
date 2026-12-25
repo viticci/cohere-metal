@@ -38,24 +38,7 @@ extension Engine {
         init(engine: Engine) throws {
             let gpu = engine.gpu
             let dc = engine.cfg.decoder
-            let K = dc.dim
-            let head = engine.dec.head
-            if engine.int4Roles.contains(.head) {
-                let pipe = try gpu.pipeline("gemv_q4_r2", ints: [0: Epi.float.rawValue, 7: Int32(K / 32)],
-                                            bools: [2: true, 4: true, 5: true, 6: false])
-                let tgBytes = (16 * (K / 32 + 1) + K / 32 + 8) * 4
-                headFloat = Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
-                                perGroup: 16, threads: 256, tgBytes: tgBytes,
-                                multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
-            } else {
-                // Same rows per threadgroup as the output layer's own kernel: the single-row decode dispatches this
-                // copy from the indirect slot that `head.perGroup` sizes.
-                let pipe = try gpu.pipeline("gemv_q8_r\(head.perGroup / 8)", ints: [0: Epi.float.rawValue],
-                                            bools: [2: true, 4: true, 6: false])
-                headFloat = Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
-                                perGroup: head.perGroup, threads: 256, tgBytes: 16,
-                                multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
-            }
+            headFloat = try engine.floatHead()
             decNextMargin = try gpu.pipeline("dec_next_margin")
             copyKVBeam = try gpu.pipeline("copy_kv_beam")
 
@@ -70,6 +53,28 @@ extension Engine {
             beamLogits = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: dc.vocab * 4, options: .storageModeShared)! }
             beamTokens = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: engine.maxLen * 4, options: .storageModeShared)! }
             beamState = (0..<Self.maxBeams).map { _ in dev.makeBuffer(length: 32, options: .storageModeShared)! }
+        }
+    }
+
+    /// The output layer, giving every token's score instead of the best token.
+    func floatHead() throws -> Mat {
+        let K = cfg.decoder.dim
+        let head = dec.head
+        if int4Roles.contains(.head) {
+            let pipe = try gpu.pipeline("gemv_q4_r2", ints: [0: Epi.float.rawValue, 7: Int32(K / 32)],
+                                        bools: [2: true, 4: true, 5: true, 6: false])
+            let tgBytes = (16 * (K / 32 + 1) + K / 32 + 8) * 4
+            return Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
+                       perGroup: 16, threads: 256, tgBytes: tgBytes,
+                       multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
+        } else {
+            // Same rows per threadgroup as the output layer's own kernel: the single-row decode dispatches this
+            // copy from the indirect slot that `head.perGroup` sizes.
+            let pipe = try gpu.pipeline("gemv_q8_r\(head.perGroup / 8)", ints: [0: Epi.float.rawValue],
+                                        bools: [2: true, 4: true, 6: false])
+            return Mat(wBuf: head.wBuf, q: head.q, s: head.s, pipeline: pipe,
+                       perGroup: head.perGroup, threads: 256, tgBytes: 16,
+                       multiRow: head.multiRow, multiPerGroup: 8, multiThreads: 256)
         }
     }
 

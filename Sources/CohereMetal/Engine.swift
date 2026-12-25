@@ -82,6 +82,9 @@ public final class Engine {
     var alignment: (heads: AlignmentHeads, tokenizer: AlignmentTokenizer)?
     /// Lazy research state for word-gated micro-beam search (--beam, OFF by default).
     var beamState: BeamState?
+    /// For leaving a run of symbols, made the first time a decoder gets stuck in one: the output layer that gives every
+    /// token's score, and those scores at the two places the run can be left.
+    private var symbolRunScores: (head: Mat, before: MTLBuffer, after: MTLBuffer)?
 
     /// `int4`: decoder roles stored at 4 bits; the rest are int8. All 4-bit scores the same as fp16 (see README, Accuracy)
     /// and reads 37% fewer bytes per token than int8.
@@ -787,11 +790,31 @@ public final class Engine {
         // GPU stays fed with zero bubbles while reducing CB overhead and checking unified-memory `st[1]` between chunks.
         let maxSteps = min(maxLen - prompt.count, Engine.tokenCap(encoderFrames: T3))
         initIndirectArgs(idle: false)
-        var encodedSteps = 0
+        var encodedSteps = 0, dropped = 0  // steps that wrote the text so far, and steps whose tokens were taken back
         var inflight: [MTLCommandBuffer] = [cb]
-        while encodedSteps < maxSteps && st[1] == 0 {
+        func drain() throws {
+            for c in inflight { c.waitUntilCompleted() }
+            if let error = cb.error ?? inflight.compactMap(\.error).first { throw error }
+            inflight = []
+        }
+        var looked = prompt.count, waysOut = 0  // symbol runs are looked for from here, past the last one that was left
+        while true {
             while inflight.count >= 2 { inflight.removeFirst().waitUntilCompleted() }
-            if st[1] != 0 { break }
+            let ended = encodedSteps >= maxSteps || st[1] != 0
+            if ended { try drain() }
+            // Look only at tokens the GPU is done with: a command buffer in flight still writes its 8.
+            let written = inflight.isEmpty ? min(prompt.count + encodedSteps, Int(st[0]) + 2) : prompt.count + encodedSteps - 8
+            if waysOut < SymbolRun.maxWaysOut, written - looked > SymbolRun.longest,
+               let start = SymbolRun.start(in: tok, looked..<written, isSymbol: detok.isSymbol) {
+                try drain()
+                let cut = try leaveSymbolRun(at: start, S: T3)
+                waysOut += 1
+                looked = cut
+                dropped += encodedSteps + 2 - (cut + 1 - prompt.count)
+                encodedSteps = cut + 1 - prompt.count
+                continue
+            }
+            if ended { break }
             let n = min(8, maxSteps - encodedSteps)
             let cbStep = gpu.queue.makeCommandBuffer()!
             let stepPass = Pass(cbStep, profiler: profiler)
@@ -801,11 +824,50 @@ public final class Engine {
             inflight.append(cbStep)
             encodedSteps += n
         }
-        for c in inflight { c.waitUntilCompleted() }
-        if let error = cb.error ?? inflight.compactMap(\.error).first { throw error }
         let count = Int(st[0]) + 2
         let ids = (prompt.count..<min(count, maxLen)).map { Int(tok[$0]) }
-        return (ids, cb, encodedSteps, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
+        return (ids, cb, encodedSteps + dropped, cpuEncode, st[1] == 0 && ids.count >= maxSteps)
+    }
+
+    /// Takes back a run of one symbol from its first token, at `start`, and writes the token that leaves it
+    /// (SymbolRun.wayOut). Decoding can go on from there. Returns the position of that token.
+    private func leaveSymbolRun(at start: Int, S: Int) throws -> Int {
+        let vocab = cfg.decoder.vocab
+        if symbolRunScores == nil {
+            func buffer() -> MTLBuffer { gpu.device.makeBuffer(length: vocab * 4, options: .storageModeShared)! }
+            symbolRunScores = (try floatHead(), buffer(), buffer())
+        }
+        let (head, before, after) = symbolRunScores!
+        let tok = tokens.contents().assumingMemoryBound(to: Int32.self)
+        let st = state.contents().assumingMemoryBound(to: Int32.self)
+        func run(from position: Int, _ encode: (Pass) -> Void) throws {
+            st[0] = Int32(position); st[1] = 0
+            initIndirectArgs(idle: false)
+            let cb = gpu.queue.makeCommandBuffer()!
+            let pass = Pass(cb, profiler: profiler)
+            encodeEmbedding(pass, rows: 1)
+            encode(pass)
+            pass.end()
+            cb.commit()
+            cb.waitUntilCompleted()
+            if let error = cb.error { throw error }
+        }
+        try run(from: start - 1) { encodeSteps($0, count: 1, S: S, firstRows: 1, scores: (head, before)) }
+        try run(from: start) { encodeSteps($0, count: 1, S: S, firstRows: 1, scores: (head, after)) }
+        func scores(_ b: MTLBuffer) -> UnsafeBufferPointer<Float> {
+            UnsafeBufferPointer(start: b.contents().assumingMemoryBound(to: Float.self), count: vocab)
+        }
+        let way = SymbolRun.wayOut(of: Int(tok[start]), before: scores(before), after: scores(after)) {
+            $0 != cfg.eos && detok.isSymbol($0)
+        }
+        let cut = way.keepsOne ? start + 1 : start
+        tok[cut] = Int32(way.token)
+        if way.token == cfg.eos {
+            st[0] = Int32(cut - 1); st[1] = 1
+        } else {
+            try run(from: cut) { _ in }  // loads the token's embedding for the next step
+        }
+        return cut
     }
 
     // MARK: - the Neural Engine path
@@ -1476,7 +1538,8 @@ public final class Engine {
 
     /// `count` decoder steps, the first feeding `firstRows` tokens (the prompt) and the rest one each. Every kernel reads
     /// the position from `state`, so the CPU needs to know nothing about where decoding has got to.
-    private func encodeSteps(_ pass: Pass, count: Int, S: Int, firstRows: Int) {
+    /// With `scores`, a step ends with every token's score in that buffer; it picks no token and stays at its position.
+    private func encodeSteps(_ pass: Pass, count: Int, S: Int, firstRows: Int, scores: (head: Mat, out: MTLBuffer)? = nil) {
         let dc = cfg.decoder, DD = dc.dim
         let qkvN = (dc.heads + 2 * dc.kv_heads) * dc.head_dim
         var sBytes = Int32(S), eps = Float(dc.eps), maxT3Bytes = Int32(maxT3)
@@ -1552,6 +1615,11 @@ public final class Engine {
                 gemv(pass, "gemv cross.o", l.crossO, x: dah, out: xd, N: DD, K: DD, rows: rows, indirectSlot: 5, bound: &bound)
                 gemv(pass, "gemv gate-up (norm)", l.gateUp, x: xd, out: dh, N: dc.ffn, K: DD, rows: rows, norm: l.mlpNorm, indirectSlot: 6, bound: &bound)
                 gemv(pass, "gemv down", l.down, x: dh, out: xd, N: DD, K: dc.ffn, rows: rows, indirectSlot: 7, bound: &bound)
+            }
+            if let scores {
+                gemv(pass, "gemv head (scores)", scores.head, x: xd, xOffset: (rows - 1) * DD * 4, out: scores.out, N: dc.vocab, K: DD,
+                     rows: 1, norm: dec.finalNorm, bound: &bound)
+                continue
             }
             // only the last row's next token matters
             gemv(pass, "gemv head (norm)", dec.head, x: xd, xOffset: (rows - 1) * DD * 4, out: logits, N: dc.vocab, K: DD, rows: 1,
