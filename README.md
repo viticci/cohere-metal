@@ -160,6 +160,8 @@ let (text, timing) = try engine.transcribe(samples)         // 16 kHz mono Float
 let (raw, _) = try engine.transcribe(samples, mode: .verbatim)
 ```
 
+`transcribe` also takes a `revise` closure that makes the text itself. It gets the tokens, the close second choices for each of them, and a way to go on decoding from any of those (`Engine.Decoded`). Keeping the choices costs no measurable time.
+
 An `Engine` handles one transcription at a time. Make one when your app starts and keep it.
 
 The package builds for macOS 15 and iOS 18, so an app that still supports those can depend on it. There, `Engine()` throws `EngineError.needsMacOS26`, and the app can fall back to another engine.

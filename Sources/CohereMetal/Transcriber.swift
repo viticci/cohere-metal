@@ -82,6 +82,14 @@ public actor CohereTranscriber {
         return try eng.transcribe(audio, mode: mode, language: language, timestamps: timestamps)
     }
 
+    /// The same without word times. `revise` makes the text of each stretch of audio, with the decoder's close second
+    /// choices at hand (Engine.Decoded).
+    public func transcribe(_ audio: [Float], mode: Engine.Mode = .clean, language: String = "en",
+                           revise: @Sendable @escaping (Engine.Decoded) throws -> String) throws -> Engine.Transcript {
+        let (text, timing) = try ensureEngine().transcribe(audio, mode: mode, language: language, revise: revise)
+        return Engine.Transcript(text: text, words: [], timing: timing, alignSeconds: 0, alignmentError: nil)
+    }
+
     /// Force-aligns an existing transcript to a single audio clip (<= 35 s) without running the decoder.
     public func align(_ audio: [Float], text: String, language: String = "en") throws
         -> (words: [Engine.Word], timing: Engine.Timing, alignSeconds: Double, alignmentError: String?) {
